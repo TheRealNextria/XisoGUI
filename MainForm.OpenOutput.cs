@@ -7,7 +7,8 @@ namespace XisoGUI
 {
     public partial class MainForm : Form
     {
-        // Adds the method referenced by btnOpenOutput_Click
+        private void btnOpenOutput_Click(object sender, EventArgs e) => OpenOutputFolder();
+
         private void OpenOutputFolder()
         {
             try

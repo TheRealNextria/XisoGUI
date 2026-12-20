@@ -1,15 +1,13 @@
 //
-// MainForm.cs — v1.6.1 (Disc Grouping + Overwrite/Skip/Cancel Prompt)
+// MainForm.cs — XisoGUI main window (built-in XISO extractor, no extract-xiso.exe needed)
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
-using System.Net.Http;
-using System.Text.Json;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -17,22 +15,66 @@ namespace XisoGUI
 {
     public partial class MainForm : Form
     {
-        private readonly BindingList<WorkItem> _queue = new BindingList<WorkItem>();
+        private readonly List<WorkItem> _queue = new List<WorkItem>();
         private readonly HashSet<string> _seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private Process? _proc;
+        private CancellationTokenSource? _cts;
         private bool _isRunning;
+        private OverwriteChoice? _overwriteForRun; // set by "Overwrite all" / "Skip all" for the current run
 
         private const int ExitCodeUserCanceled = -999;
         private const int ExitCodeSkipped      = -2;
-		
-		
-		public MainForm()
+        private const int ExitCodeDoneWithWarnings = -3;
+
+        public MainForm()
         {
             InitializeComponent();
+            Text += "  v" + Application.ProductVersion.Split('+')[0];
             InitializeQueue();
             InitializeOptions();
-            AutoDetectExtractXiso();
+            InitializeLog();
+            ApplySettings(AppSettings.Load());
             UpdateUi();
+        }
+
+        // ---- 10. Remember settings between sessions ----
+        private void ApplySettings(AppSettings s)
+        {
+            if (!string.IsNullOrWhiteSpace(s.OutputDir)) txtOutput.Text = s.OutputDir;
+            chkContinueOnError.Checked = s.ContinueOnError;
+
+            foreach (DataGridViewRow row in gridOptions.Rows)
+            {
+                var key = Convert.ToString(row.Cells[1].Value) ?? string.Empty;
+                if (s.Options.TryGetValue(key, out var on)) row.Cells[0].Value = on;
+            }
+
+            if (s.WindowBounds is { Length: 4 } b)
+            {
+                var rect = new System.Drawing.Rectangle(b[0], b[1], Math.Max(b[2], MinimumSize.Width), Math.Max(b[3], MinimumSize.Height));
+                // Only restore if the window would be visible on one of the current screens.
+                if (Screen.AllScreens.Any(sc => sc.WorkingArea.IntersectsWith(rect)))
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Bounds = rect;
+                }
+            }
+        }
+
+        private void SaveSettings()
+        {
+            var s = new AppSettings
+            {
+                OutputDir = txtOutput.Text.Trim(),
+                ContinueOnError = chkContinueOnError.Checked,
+            };
+            foreach (DataGridViewRow row in gridOptions.Rows)
+            {
+                var key = Convert.ToString(row.Cells[1].Value) ?? string.Empty;
+                if (key.Length > 0) s.Options[key] = row.Cells[0].Value as bool? ?? false;
+            }
+            var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            s.WindowBounds = new[] { r.X, r.Y, r.Width, r.Height };
+            s.Save();
         }
 
         private void InitializeQueue()
@@ -44,34 +86,37 @@ namespace XisoGUI
             lvQueue.DragEnter += LvQueue_DragEnter;
             lvQueue.DragDrop += LvQueue_DragDrop;
             lvQueue.ItemChecked += LvQueue_ItemChecked;
+            lvQueue.ItemCheck += (_, e) => { if (_isRunning) e.NewValue = e.CurrentValue; }; // 11. no changes mid-run
 
-            txtExe.TextChanged += (_, __) => UpdateUi();
             txtOutput.Text = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         }
 
         private void InitializeOptions()
         {
             gridOptions.Rows.Clear();
-            gridOptions.Rows.Add(false, "-v", "Verbose output");
+            gridOptions.Rows.Add(false, "-v", "Verbose output (log every file)");
             gridOptions.Rows.Add(true,  "-s", "Skip $SystemUpdate folder");
             gridOptions.Rows.Add(true,  "ui:group-discs", "Group multi-disc ISOs (Disc N subfolders)");
         }
 
         private void LvQueue_ItemChecked(object? sender, ItemCheckedEventArgs e)
         {
+            if (e.Item.Tag is WorkItem wi) wi.Checked = e.Item.Checked;
             lblCount.Text = $"{lvQueue.Items.Count} ISO(s), {lvQueue.CheckedItems.Count} selected";
             UpdateUi();
         }
 
         private void LvQueue_DragEnter(object? sender, DragEventArgs e)
         {
-            if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+            if (!_isRunning && e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
                 e.Effect = DragDropEffects.Copy;
+            else
+                e.Effect = DragDropEffects.None;
         }
 
         private void LvQueue_DragDrop(object? sender, DragEventArgs e)
         {
-            if (e.Data == null) return;
+            if (e.Data == null || _isRunning) return;
             var files = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (files != null) AddPaths(files);
         }
@@ -82,27 +127,67 @@ namespace XisoGUI
             catch { return p.Trim(); }
         }
 
+        private static bool IsIsoFile(string p) =>
+            p.EndsWith(".iso", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".xiso", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Add ISO files; folders are searched (including subfolders) for .iso/.xiso files.</summary>
         private void AddPaths(IEnumerable<string> paths)
         {
-            int added = 0, skipped = 0;
+            int added = 0, skipped = 0, invalid = 0;
+
+            var files = new List<string>();
             foreach (var raw in paths)
             {
                 var p = NormalizePath(raw);
-                if (File.Exists(p))
+                if (Directory.Exists(p))
                 {
-                    var ext = Path.GetExtension(p).ToLowerInvariant();
-                    if (ext == ".iso" || ext == ".xiso")
-                    {
-                        if (_seenPaths.Contains(p)) { skipped++; continue; }
-                        _queue.Add(new WorkItem { Path = p, Type = WorkType.Xiso });
-                        _seenPaths.Add(p);
-                        added++;
-                    }
+                    try { files.AddRange(Directory.EnumerateFiles(p, "*.*", SearchOption.AllDirectories).Where(IsIsoFile)); }
+                    catch (Exception ex) { AppendLog($"Folder scan error ({p}): {ex.Message}"); }
+                }
+                else if (File.Exists(p) && IsIsoFile(p))
+                {
+                    files.Add(p);
                 }
             }
+
+            UseWaitCursor = true;
+            try
+            {
+                foreach (var f in files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                {
+                    var p = NormalizePath(f);
+                    if (!_seenPaths.Add(p)) { skipped++; continue; }
+
+                    var format = XisoExtractor.DetectImageType(p);
+                    long size = 0;
+                    try { size = new FileInfo(p).Length; } catch { }
+
+                    var item = new WorkItem
+                    {
+                        Path = p,
+                        Format = format ?? "Not an Xbox ISO",
+                        Size = size,
+                        Checked = format != null
+                    };
+                    if (format == null)
+                    {
+                        item.Status = "Invalid";
+                        invalid++;
+                    }
+                    _queue.Add(item);
+                    added++;
+                }
+            }
+            finally
+            {
+                UseWaitCursor = false;
+            }
+
             RefreshQueueView();
+            if (added > 0) AppendLog($"> Added {added} ISO(s).");
             if (skipped > 0) AppendLog($"> Skipped {skipped} duplicate(s).");
-            if (added > 0) AppendLog($"> Added {added} new ISO(s).");
+            if (invalid > 0) AppendLog($"> {invalid} file(s) are not valid Xbox / Xbox 360 ISOs and were left unchecked.");
+            if (files.Count == 0) AppendLog("> No .iso / .xiso files found.");
         }
 
         private void RefreshQueueView()
@@ -110,10 +195,10 @@ namespace XisoGUI
             lvQueue.Items.Clear();
             foreach (var it in _queue)
             {
-                var lvi = new ListViewItem(new[] { it.Path, it.Type.ToString(), it.Status })
+                var lvi = new ListViewItem(new[] { it.Path, it.Format, XisoExtractor.FormatBytes(it.Size), it.Status })
                 {
                     Tag = it,
-                    Checked = true
+                    Checked = it.Checked
                 };
                 lvQueue.Items.Add(lvi);
             }
@@ -173,21 +258,6 @@ namespace XisoGUI
             RefreshQueueView();
         }
 
-        private void btnBrowseExe_Click(object sender, EventArgs e)
-        {
-            using var ofd = new OpenFileDialog
-            {
-                Title = "Locate extract-xiso.exe",
-                Filter = "extract-xiso.exe|extract-xiso.exe|All files|*.*",
-                Multiselect = false
-            };
-            if (ofd.ShowDialog(this) == DialogResult.OK)
-            {
-                txtExe.Text = ofd.FileName;
-                UpdateUi();
-            }
-        }
-
         private void btnBrowseOutput_Click(object sender, EventArgs e)
         {
             using var fbd = new FolderBrowserDialog { Description = string.Empty };
@@ -195,19 +265,48 @@ namespace XisoGUI
                 txtOutput.Text = fbd.SelectedPath;
         }
 
-        private async void btnRun_Click(object sender, EventArgs e) => await RunQueueAsync();
-
-        private void btnStop_Click(object sender, EventArgs e)
+        private async void btnRun_Click(object sender, EventArgs e)
         {
             try
             {
-                if (_proc != null && !_proc.HasExited)
-                {
-                    try { _proc.Kill(entireProcessTree: true); }
-                    catch { _proc.Kill(); }
-                }
+                await RunQueueAsync();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppendLog("ERROR: " + ex);
+                MessageBox.Show(this, "An unexpected error occurred:\n\n" + ex.Message, "XisoGUI",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // 3. Don't let the window close in the middle of writing a file.
+        private bool _closeWhenStopped;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_isRunning)
+            {
+                e.Cancel = true;
+                if (_closeWhenStopped) return; // already stopping
+
+                var resp = MessageBox.Show(this,
+                    "An extraction is still running.\n\nStop it and close XisoGUI?",
+                    "Extraction in progress", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (resp == DialogResult.Yes)
+                {
+                    _closeWhenStopped = true;
+                    _cts?.Cancel(); // RunQueueAsync closes the form once the current file is cleaned up
+                }
+                return;
+            }
+            SaveSettings();
+            base.OnFormClosing(e);
+        }
+
+        private void btnStop_Click(object sender, EventArgs e)
+        {
+            _cts?.Cancel();
         }
 
         private async Task RunQueueAsync()
@@ -225,41 +324,11 @@ namespace XisoGUI
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(txtExe.Text) || !File.Exists(txtExe.Text))
-                AutoDetectExtractXiso();
-
-            if (string.IsNullOrWhiteSpace(txtExe.Text) || !File.Exists(txtExe.Text))
-            {
-                var res = MessageBox.Show(this,
-                    "extract-xiso.exe was not found. Do you want me to download the latest Windows build and place it next to this app?",
-                    "extract-xiso missing", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (res == DialogResult.Yes)
-                {
-                    AppendLog("> Fetching latest extract-xiso release from GitHub...");
-                    var path = await TryDownloadExtractXisoAsync();
-                    if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                    {
-                        txtExe.Text = path;
-                        AppendLog($"> Downloaded and placed at: {path}");
-                        UpdateUi();
-                    }
-                    else
-                    {
-                        MessageBox.Show(this, "Could not download extract-xiso automatically. Please download it manually.",
-                            "Download failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        UpdateUi();
-                        return;
-                    }
-                }
-                else
-                {
-                    UpdateUi();
-                    return;
-                }
-            }
-
             _isRunning = true;
+            _overwriteForRun = null;
+            _cts = new CancellationTokenSource();
             UpdateUi();
+            _logQueue.Clear();
             txtLog.Clear();
 
             try
@@ -269,14 +338,14 @@ namespace XisoGUI
                     item.Status = "Extracting...";
                     UpdateItem(item);
 
-                    var exit = await ExtractOneAsync(item);
+                    var exit = await ExtractOneAsync(item, _cts.Token);
 
                     if (exit == ExitCodeUserCanceled)
                     {
                         item.Status = "Canceled by user";
                         UpdateItem(item);
-						break;
-}
+                        break;
+                    }
                     if (exit == ExitCodeSkipped)
                     {
                         // Keep "Skipped (exists)" status set earlier and continue to next
@@ -284,6 +353,15 @@ namespace XisoGUI
                         continue;
                     }
 
+
+                    if (exit == ExitCodeDoneWithWarnings)
+                    {
+                        item.Status = "Done (with warnings)";
+                        UpdateItem(item);
+                        if (chkDeleteIsoAfterSuccess.Checked)
+                            AppendLog("> Source ISO kept because the extraction had warnings.");
+                        continue;
+                    }
 
                     if (exit == 0)
                     {
@@ -294,9 +372,11 @@ namespace XisoGUI
                         {
                             try
                             {
-                                File.Delete(item.Path);
-                                AppendLog($"> Deleted source ISO: {item.Path}");
-                                item.Status = "Done (ISO deleted)";
+                                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(item.Path,
+                                    Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                                    Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                                AppendLog($"> Moved source ISO to the Recycle Bin: {item.Path}");
+                                item.Status = "Done (ISO to Recycle Bin)";
                                 UpdateItem(item);
                             }
                             catch (Exception ex)
@@ -319,136 +399,146 @@ namespace XisoGUI
             finally
             {
                 _isRunning = false;
+                _cts.Dispose();
+                _cts = null;
                 UpdateUi();
+                if (_closeWhenStopped) BeginInvoke(new Action(Close));
             }
         }
 
-        private async Task<int> ExtractOneAsync(WorkItem item)
+        private async Task<int> ExtractOneAsync(WorkItem item, CancellationToken ct)
         {
-            var (args, ensureDir, workdir) = BuildExtractArgs(item);
+            var target = ResolveTarget(item, out bool skipSystemUpdate, out bool verbose);
 
-            // Prompt: Yes = Overwrite, No = Skip, Cancel = stop whole run
-            if (!string.IsNullOrEmpty(ensureDir) && Directory.Exists(ensureDir))
+            // Destination exists: Overwrite / Overwrite all / Skip / Skip all / Stop
+            if (Directory.Exists(target))
             {
-                var resp = MessageBox.Show(
-                    this,
-                    "The destination already exists:\n\n" + ensureDir +
-                    "\n\nYes = Overwrite (delete and recreate)\nNo = Skip this game\nCancel = Stop the entire run",
-                    "Destination exists",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2
-                );
+                var choice = _overwriteForRun ?? OverwriteDialog.Ask(this, target);
+                if (choice == OverwriteChoice.OverwriteAll) { _overwriteForRun = OverwriteChoice.Overwrite; choice = OverwriteChoice.Overwrite; }
+                if (choice == OverwriteChoice.SkipAll)      { _overwriteForRun = OverwriteChoice.Skip;      choice = OverwriteChoice.Skip; }
 
-                if (resp == DialogResult.Cancel)
+                if (choice == OverwriteChoice.Stop)
                     return ExitCodeUserCanceled;
 
-                if (resp == DialogResult.No)
+                if (choice == OverwriteChoice.Skip)
                 {
-                    AppendLog($"> Skipped (destination exists): {ensureDir}");
+                    AppendLog($"> Skipped (destination exists): {target}");
                     item.Status = "Skipped (exists)";
                     UpdateItem(item);
                     return ExitCodeSkipped;
                 }
 
                 // Yes → overwrite
-                try { Directory.Delete(ensureDir, true); } catch { }
+                try
+                {
+                    Directory.Delete(target, true);
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"ERROR: Could not remove the existing folder {target}: {ex.Message}");
+                    AppendLog("> Close any program that has files open in that folder and try again.");
+                    return 4;
+                }
             }
 
-            if (!string.IsNullOrEmpty(ensureDir) && !Directory.Exists(ensureDir))
-                Directory.CreateDirectory(ensureDir);
+            AppendLog($"> Extracting {Path.GetFileName(item.Path)}");
+            AppendLog($">   to {target}");
 
-            AppendLog($"> CWD: {workdir}");
-            AppendLog($"> {txtExe.Text} {string.Join(" ", args)}");
-
-            var tcs = new TaskCompletionSource<int>();
-            var proc = new Process
+            var extractor = new XisoExtractor
             {
-                StartInfo = new ProcessStartInfo(txtExe.Text)
-                {
-                    WorkingDirectory = workdir,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                },
-                EnableRaisingEvents = true
+                SkipSystemUpdate = skipSystemUpdate,
+                Verbose = verbose,
+                Log = AppendLog,
+                Progress = ReportProgress
             };
-            foreach (var a in args) proc.StartInfo.ArgumentList.Add(a);
 
-            proc.OutputDataReceived += (s, e) => { if (e.Data != null) AppendLog(e.Data); };
-            proc.ErrorDataReceived  += (s, e) => { if (e.Data != null) AppendLog(e.Data); };
-            proc.Exited += (s, e) => tcs.TrySetResult(proc.ExitCode);
-
-            _proc = proc;
-            proc.Start();
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
-            var code = await tcs.Task;
-            proc.Dispose();
-            _proc = null;
-
-            return code;
+            ReportProgress(0, 0);
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var result = await Task.Run(() => extractor.Extract(item.Path, target, ct), ct);
+                sw.Stop();
+                AppendLog($"> Done: {result.Files} file(s), {XisoExtractor.FormatBytes(result.Bytes)} in {sw.Elapsed:mm\\:ss}");
+                if (result.Warnings > 0)
+                {
+                    AppendLog($"> {result.Warnings} warning(s) during extraction — check the log above.");
+                    return ExitCodeDoneWithWarnings;
+                }
+                return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                AppendLog("> Stopped by user.");
+                return ExitCodeUserCanceled;
+            }
+            catch (XisoException ex)
+            {
+                AppendLog("ERROR: " + ex.Message);
+                return 1;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                AppendLog("ERROR: " + ex.Message);
+                return 2;
+            }
+            catch (Exception ex)
+            {
+                AppendLog("ERROR (unexpected): " + ex);
+                return 3;
+            }
         }
 
-        private (List<string> args, string ensureDir, string workdir) BuildExtractArgs(WorkItem item)
-        {
-            var args = new List<string>();
-            string ensureDir = string.Empty;
-            string workdir = Path.GetDirectoryName(txtExe.Text) ?? Environment.CurrentDirectory;
+        private long _lastProgressTick;
 
+        // Called from the worker thread; throttled so the UI isn't flooded.
+        private void ReportProgress(long done, long total)
+        {
+            long now = Environment.TickCount64;
+            if (done != 0 && done < total && now - _lastProgressTick < 100) return;
+            _lastProgressTick = now;
+
+            if (InvokeRequired) { BeginInvoke(new Action<long, long>(SetProgress), done, total); return; }
+            SetProgress(done, total);
+        }
+
+        private void SetProgress(long done, long total)
+        {
+            int pct = total > 0 ? (int)Math.Min(100, done * 100 / total) : 0;
+            progressBar.Value = pct;
+            lblProgress.Text = total > 0
+                ? $"{pct}%  ({XisoExtractor.FormatBytes(done)} / {XisoExtractor.FormatBytes(total)})"
+                : string.Empty;
+        }
+
+        private string ResolveTarget(WorkItem item, out bool skipSystemUpdate, out bool verbose)
+        {
+            skipSystemUpdate = false;
+            verbose = false;
             bool groupDiscs = false;
+
             foreach (DataGridViewRow row in gridOptions.Rows)
             {
                 if (row.IsNewRow) continue;
                 var on = row.Cells[0].Value as bool? ?? false;
-                var key = Convert.ToString(row.Cells[1].Value) ?? string.Empty;
+                var key = (Convert.ToString(row.Cells[1].Value) ?? string.Empty).Trim();
 
-                if (key.Equals("ui:group-discs", StringComparison.OrdinalIgnoreCase))
-                {
-                    groupDiscs = on;
-                    continue;
-                }
-
-                if (on && !string.IsNullOrWhiteSpace(key))
-                {
-                    args.Add(key.Trim());
-                }
+                if (key.Equals("ui:group-discs", StringComparison.OrdinalIgnoreCase)) groupDiscs = on;
+                else if (key == "-s") skipSystemUpdate = on;
+                else if (key == "-v") verbose = on;
             }
 
             var outDir = (txtOutput.Text ?? string.Empty).Trim();
-            var input  = item.Path;
+            if (string.IsNullOrEmpty(outDir))
+                outDir = Path.GetDirectoryName(item.Path) ?? Environment.CurrentDirectory; // next to the ISO
 
-            if (!string.IsNullOrEmpty(outDir))
+            var baseName = Path.GetFileNameWithoutExtension(item.Path);
+            if (groupDiscs)
             {
-                string target;
-                if (groupDiscs)
-                {
-                    var baseName = Path.GetFileNameWithoutExtension(item.Path);
-                    var parsed = ParseDiscInfo(baseName);
-                    if (parsed.IsDisc)
-                    {
-                        var parent = Path.Combine(outDir, parsed.SeriesKey);
-                        target = Path.Combine(parent, $"Disc {parsed.DiscNumber}");
-                    }
-                    else
-                    {
-                        target = Path.Combine(outDir, baseName);
-                    }
-                }
-                else
-                {
-                    target = Path.Combine(outDir, Path.GetFileNameWithoutExtension(item.Path));
-                }
-
-                ensureDir = target;
-                workdir = target;
-                args.Add("-d");
-                args.Add(target);
+                var parsed = ParseDiscInfo(baseName);
+                if (parsed.IsDisc)
+                    return Path.Combine(outDir, parsed.SeriesKey, $"Disc {parsed.DiscNumber}");
             }
-
-            args.Add(input);
-            return (args, ensureDir, workdir);
+            return Path.Combine(outDir, baseName);
         }
 
         private static readonly Regex DiscRegex = new Regex(
@@ -477,14 +567,24 @@ namespace XisoGUI
             int.TryParse(m.Groups["num"].Value, out disc);
             disc = Math.Max(1, disc);
 
-            var series = BracketedDiscRegex.Replace(baseName, "");
-            series = DiscRegex.Replace(series, "");
-            series = ReleaseTagRegex.Replace(series, "");
-            series = series.Replace("__", "_").Replace("..", ".").Replace("--", "-");
-            series = series.Trim().Trim('_', '-', '.', ' ');
-            if (string.IsNullOrWhiteSpace(series)) series = baseName;
+            // The game name is everything BEFORE the disc tag. Labels after it differ per disc
+            // (e.g. "(Disc 1) (Install)" / "(Disc 2) (Play)") and must not split the group.
+            var series = CleanSeriesName(baseName.Substring(0, m.Index));
+
+            // Disc tag at the very start (e.g. "Disc 1 - Game"): fall back to removing it from the whole name.
+            if (series.Length == 0)
+                series = CleanSeriesName(DiscRegex.Replace(BracketedDiscRegex.Replace(baseName, ""), " "));
+            if (series.Length == 0) series = baseName;
 
             return new DiscInfo(true, disc, series);
+        }
+
+        private static string CleanSeriesName(string s)
+        {
+            s = ReleaseTagRegex.Replace(s, "");
+            s = s.Replace("__", "_").Replace("..", ".").Replace("--", "-");
+            s = Regex.Replace(s, @"\s{2,}", " ");
+            return s.Trim().Trim('_', '-', '.', ' ', '(', '[', '{');
         }
 
         private readonly struct DiscInfo
@@ -499,14 +599,39 @@ namespace XisoGUI
             public static DiscInfo NotDisc(string baseName) => new DiscInfo(false, 0, baseName);
         }
 
+        // ---- 12. Buffered log: worker threads only enqueue, the UI appends in batches ----
+        private readonly ConcurrentQueue<string> _logQueue = new();
+        private System.Windows.Forms.Timer? _logTimer;
+        private const int MaxLogChars = 2_000_000;
+
+        private void InitializeLog()
+        {
+            txtLog.MaxLength = 0; // no 32K limit on appended text
+            _logTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            _logTimer.Tick += (_, __) => FlushLog();
+            _logTimer.Start();
+        }
+
         private void AppendLog(string line)
         {
-            if (txtLog.InvokeRequired)
+            _logQueue.Enqueue(line);
+            if (!InvokeRequired && IsHandleCreated) FlushLog();
+        }
+
+        private void FlushLog()
+        {
+            if (_logQueue.IsEmpty) return;
+            var sb = new StringBuilder();
+            while (_logQueue.TryDequeue(out var line))
+                sb.Append(line).Append(Environment.NewLine);
+
+            if (txtLog.TextLength + sb.Length > MaxLogChars)
             {
-                txtLog.Invoke(new Action<string>(AppendLog), line);
-                return;
+                // Keep the newest half of the log.
+                var text = txtLog.Text;
+                txtLog.Text = text.Substring(text.Length / 2);
             }
-            txtLog.AppendText(line + Environment.NewLine);
+            txtLog.AppendText(sb.ToString());
         }
 
         private void UpdateItem(WorkItem item)
@@ -515,7 +640,7 @@ namespace XisoGUI
             {
                 if (ReferenceEquals(lvi.Tag, item))
                 {
-                    lvi.SubItems[2].Text = item.Status;
+                    lvi.SubItems[3].Text = item.Status;
                     break;
                 }
             }
@@ -530,17 +655,22 @@ namespace XisoGUI
             btnBrowseInput.Enabled = idle;
             btnRemove.Enabled      = idle;
             btnClear.Enabled       = idle;
+            btnCheckAll.Enabled    = idle;
+            btnUncheckAll.Enabled  = idle;
+            txtOutput.ReadOnly     = !idle;
+            btnBrowseOutput.Enabled = idle;
+            if (chkContinueOnError != null) chkContinueOnError.Enabled = idle;
             if (gridOptions != null) gridOptions.Enabled = idle;
             if (chkDeleteIsoAfterSuccess != null) chkDeleteIsoAfterSuccess.Enabled = idle;
         }
     }
 
-    public enum WorkType { Xiso, Directory, File }
-
     public class WorkItem
     {
         public string Path { get; set; } = string.Empty;
-        public WorkType Type { get; set; } = WorkType.Xiso;
+        public string Format { get; set; } = string.Empty;
+        public long Size { get; set; }
         public string Status { get; set; } = "Queued";
+        public bool Checked { get; set; } = true;
     }
 }

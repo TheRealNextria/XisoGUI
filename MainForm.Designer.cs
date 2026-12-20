@@ -4,19 +4,20 @@ namespace XisoGUI
     {
         private System.ComponentModel.IContainer components = null;
         private System.Windows.Forms.Button btnCheckAll;
-private System.Windows.Forms.Button btnUncheckAll;
-private System.Windows.Forms.TextBox txtExe;
-        private System.Windows.Forms.Button btnBrowseExe;
+        private System.Windows.Forms.Button btnUncheckAll;
+        private System.Windows.Forms.ProgressBar progressBar;
+        private System.Windows.Forms.Label lblProgress;
         private System.Windows.Forms.ListView lvQueue;
         private System.Windows.Forms.ColumnHeader colPath;
         private System.Windows.Forms.ColumnHeader colType;
+        private System.Windows.Forms.ColumnHeader colSize;
         private System.Windows.Forms.ColumnHeader colStatus;
         private System.Windows.Forms.Button btnAddFiles;
         private System.Windows.Forms.Button btnBrowseInput;
         private System.Windows.Forms.Button btnRemove;
         private System.Windows.Forms.Button btnClear;
-        
-        private System.Windows.Forms.Button btnOpenOutput;private System.Windows.Forms.TextBox txtOutput;
+        private System.Windows.Forms.Button btnOpenOutput;
+        private System.Windows.Forms.TextBox txtOutput;
         private System.Windows.Forms.Button btnBrowseOutput;
         private System.Windows.Forms.Button btnRun;
         private System.Windows.Forms.Button btnStop;
@@ -38,11 +39,12 @@ private System.Windows.Forms.TextBox txtExe;
 
         private void InitializeComponent()
         {
-            txtExe = new TextBox();
-            btnBrowseExe = new Button();
+            progressBar = new ProgressBar();
+            lblProgress = new Label();
             lvQueue = new ListView();
             colPath = new ColumnHeader();
             colType = new ColumnHeader();
+            colSize = new ColumnHeader();
             colStatus = new ColumnHeader();
             btnAddFiles = new Button();
             btnBrowseInput = new Button();
@@ -66,29 +68,27 @@ private System.Windows.Forms.TextBox txtExe;
             ((System.ComponentModel.ISupportInitialize)gridOptions).BeginInit();
             SuspendLayout();
             // 
-            // txtExe
+            // progressBar
             // 
-            txtExe.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            txtExe.Location = new Point(12, 12);
-            txtExe.Name = "txtExe";
-            txtExe.PlaceholderText = "Path to extract-xiso.exe";
-            txtExe.Size = new Size(640, 23);
-            txtExe.TabIndex = 17;
+            progressBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            progressBar.Location = new Point(12, 12);
+            progressBar.Name = "progressBar";
+            progressBar.Size = new Size(520, 23);
+            progressBar.TabIndex = 17;
             // 
-            // btnBrowseExe
+            // lblProgress
             // 
-            btnBrowseExe.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            btnBrowseExe.Location = new Point(658, 12);
-            btnBrowseExe.Name = "btnBrowseExe";
-            btnBrowseExe.Size = new Size(90, 23);
-            btnBrowseExe.TabIndex = 16;
-            btnBrowseExe.Text = "Browse...";
-            btnBrowseExe.Click += btnBrowseExe_Click;
+            lblProgress.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            lblProgress.Location = new Point(538, 12);
+            lblProgress.Name = "lblProgress";
+            lblProgress.Size = new Size(210, 23);
+            lblProgress.TabIndex = 16;
+            lblProgress.TextAlign = ContentAlignment.MiddleLeft;
             // 
             // lvQueue
             // 
             lvQueue.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            lvQueue.Columns.AddRange(new ColumnHeader[] { colPath, colType, colStatus });
+            lvQueue.Columns.AddRange(new ColumnHeader[] { colPath, colType, colSize, colStatus });
             lvQueue.Location = new Point(12, 80);
             lvQueue.Name = "lvQueue";
             lvQueue.Size = new Size(736, 260);
@@ -99,17 +99,23 @@ private System.Windows.Forms.TextBox txtExe;
             // colPath
             // 
             colPath.Text = "Path";
-            colPath.Width = 450;
+            colPath.Width = 360;
             // 
             // colType
             // 
-            colType.Text = "Type";
-            colType.Width = 80;
+            colType.Text = "Format";
+            colType.Width = 110;
+            // 
+            // colSize
+            // 
+            colSize.Text = "Size";
+            colSize.TextAlign = HorizontalAlignment.Right;
+            colSize.Width = 80;
             // 
             // colStatus
             // 
             colStatus.Text = "Status";
-            colStatus.Width = 120;
+            colStatus.Width = 150;
             // 
             // btnAddFiles
             // 
@@ -172,7 +178,7 @@ private System.Windows.Forms.TextBox txtExe;
             txtOutput.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             txtOutput.Location = new Point(12, 498);
             txtOutput.Name = "txtOutput";
-            txtOutput.PlaceholderText = "Output directory (used for Extract/Rewrite targets and Create output .iso)";
+            txtOutput.PlaceholderText = "Output folder (empty = next to each ISO)";
             txtOutput.Size = new Size(640, 23);
             txtOutput.TabIndex = 6;
             // 
@@ -285,9 +291,9 @@ private System.Windows.Forms.TextBox txtExe;
             chkDeleteIsoAfterSuccess.AutoSize = true;
             chkDeleteIsoAfterSuccess.Location = new Point(358, 537);
             chkDeleteIsoAfterSuccess.Name = "chkDeleteIsoAfterSuccess";
-            chkDeleteIsoAfterSuccess.Size = new Size(201, 19);
+            chkDeleteIsoAfterSuccess.Size = new Size(300, 19);
             chkDeleteIsoAfterSuccess.TabIndex = 20;
-            chkDeleteIsoAfterSuccess.Text = "Delete ISO after successful extraction";
+            chkDeleteIsoAfterSuccess.Text = "Move ISO to Recycle Bin after successful extraction";
             chkDeleteIsoAfterSuccess.UseVisualStyleBackColor = true;
             // 
             // MainForm
@@ -312,12 +318,12 @@ private System.Windows.Forms.TextBox txtExe;
             Controls.Add(btnCheckAll);
             Controls.Add(btnAddFiles);
             Controls.Add(lvQueue);
-            Controls.Add(btnBrowseExe);
-            Controls.Add(txtExe);
+            Controls.Add(lblProgress);
+            Controls.Add(progressBar);
             MinimumSize = new Size(700, 600);
             Name = "MainForm";
             StartPosition = FormStartPosition.CenterScreen;
-            Text = "XisoGUI — front-end for extract-xiso";
+            Text = "XisoGUI — Xbox / Xbox 360 ISO extractor";
             ((System.ComponentModel.ISupportInitialize)gridOptions).EndInit();
             ResumeLayout(false);
             PerformLayout();

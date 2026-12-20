@@ -1,5 +1,5 @@
 # 🟩 XisoGUI  
-**A simple Windows GUI for the `extract-xiso` tool — extract and manage Xbox & Xbox 360 ISOs with ease.**
+**A simple Windows GUI to extract Xbox & Xbox 360 ISOs — no external tools needed.**
 
 ![screenshot](docs/screenshot.png)  
 
@@ -7,7 +7,7 @@
 ---
 
 ## 🎯 Overview
-**XisoGUI** is a lightweight Windows Forms application that provides an easy-to-use graphical interface for the command-line tool [`extract-xiso`](https://github.com/XboxDev/extract-xiso).
+**XisoGUI** is a lightweight Windows Forms application for extracting Xbox and Xbox 360 ISO images. The extraction engine is a built-in C# port of the extract logic of [`extract-xiso`](https://github.com/XboxDev/extract-xiso), so no separate `extract-xiso.exe` is required.
 
 It automates ISO extraction, multi-disc grouping, duplicate checks, and destination management — perfect for batch-extracting Xbox or Xbox 360 game images to folders.
 
@@ -17,13 +17,18 @@ It automates ISO extraction, multi-disc grouping, duplicate checks, and destinat
 
 | Category | Description |
 |-----------|-------------|
-| 💿 **ISO Extraction** | Batch extract `.iso` and `.xiso` files using `extract-xiso.exe`. |
-| 🧩 **Auto-detect / Download** | Automatically downloads `extract-xiso.exe` if it’s missing. |
-| 🗂️ **Disc Grouping** | Detects “Disc 1”, “Disc 2”, etc., and extracts into subfolders. |
+| 💿 **ISO Extraction** | Batch extract `.iso` and `.xiso` files with the built-in extractor. |
+| 🎮 **Xbox & Xbox 360** | Supports XISO, Xbox XGD1 (redump) and Xbox 360 XGD2/XGD3 full dumps. |
+| 📊 **Progress** | Progress bar per ISO; **Stop** cancels cleanly. |
+| 🔍 **Format Detection** | Shows the format (Xbox / Xbox 360) and size of every ISO; files that aren't Xbox ISOs are marked and left unchecked. |
+| 🗂️ **Disc Grouping** | Detects “Disc 1”, “Disc 2”, etc. and extracts into `Game\Disc N` subfolders. Labels after the disc number (e.g. `(Install)` / `(Play)`) don't split a game. |
+| 📂 **Drag & Drop** | Drop ISO files or whole folders (subfolders are searched) onto the list. |
 | 🚫 **Skip Duplicates** | Prevents the same ISO from being added multiple times. |
 | 🔘 **Checkbox Control** | Check only the games you want to extract. |
 | 🧾 **Continue / Stop on Error** | Choose whether the queue stops or continues after errors. |
-| ⚙️ **Overwrite Prompt** | Prompts when a target folder exists → **Yes = Overwrite**, **No = Skip**, **Cancel = Stop**. |
+| ⚙️ **Overwrite Prompt** | When a target folder exists: **Overwrite**, **Overwrite all**, **Skip**, **Skip all** or **Stop**. |
+| 🛡️ **Safe by default** | Free-space check before extracting; incomplete/damaged ISOs are reported as warnings and never deleted; "Move ISO to Recycle Bin" uses the Recycle Bin, not permanent deletion. |
+| 💾 **Remembers Settings** | Output folder, options and window position are kept between sessions. |
 | 📁 **Open Output Folder** | Quickly open the extraction directory. |
 | ✅ **Check All / Uncheck All** | Fast selection toggles for large ISO lists. |
 | 🪶 **Portable** | Runs as a single self-contained `.exe` — no installation required. |
@@ -31,26 +36,23 @@ It automates ISO extraction, multi-disc grouping, duplicate checks, and destinat
 ---
 
 ## 🖥️ Requirements
-- Windows 10 or later  
-- `extract-xiso.exe` (auto-download supported)
+- Windows 10 or later
 
 ---
 
 ## 🚀 Usage
 
 1. **Launch `XisoGUI.exe`**
-2. **Select ISO files or a folder**  
-   - Use **Add Files** or **Add from Folder**
-3. **Set the output directory**
-4. *(Optional)* Toggle advanced options:
+2. **Add ISOs**: **Add files...**, **Add from folder...**, or drag files/folders onto the list
+3. **Set the output folder** (leave empty to extract next to each ISO)
+4. *(Optional)* Toggle options:
    - `-s` Skip `$SystemUpdate`
+   - `-v` Verbose output (log every file)
    - “Group multi-disc ISOs”
    - “Continue on error”
-5. **Click Run**
-6. When prompted:  
-   - **Yes** → overwrite existing folders  
-   - **No** → skip that ISO  
-   - **Cancel** → stop the whole queue  
+   - “Move ISO to Recycle Bin after successful extraction” (not remembered between sessions, on purpose)
+5. **Click Run**: each game is extracted to `<output>\<ISO name>`
+6. If a folder already exists, choose **Overwrite**, **Overwrite all**, **Skip**, **Skip all** or **Stop**
 
 ---
 
@@ -59,10 +61,10 @@ It automates ISO extraction, multi-disc grouping, duplicate checks, and destinat
 ```bash
 git clone https://github.com/TheRealNextria/XisoGUI.git
 cd XisoGUI
-dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -p:SelfContained=true
+dotnet publish -c Release -r win-x64
 ```
 
-Output will be in:
+Output (a single `XisoGUI.exe`) will be in:
 
 ```
 bin\Release\net8.0-windows\win-x64\publish\
@@ -75,12 +77,13 @@ bin\Release\net8.0-windows\win-x64\publish\
 - Works with both **original Xbox** and **Xbox 360** ISOs.  
 - Extraction uses the same logic as the official `extract-xiso` tool — no content modification.  
 - Folder naming and disc grouping use pattern detection for `Disc`, `DVD`, `CD`, etc.  
+- Settings are stored in `%AppData%\XisoGUI\settings.json`; unexpected errors are logged to `%AppData%\XisoGUI\error.log`.  
 
 ---
 
 ## 🛠️ Credits
 
-- Core extraction by [XboxDev / extract-xiso](https://github.com/XboxDev/extract-xiso)  
+- Extraction logic ported from [XboxDev / extract-xiso](https://github.com/XboxDev/extract-xiso)  
 - GUI by Nextria
 - Icon design by ChatGPT + Xbox-themed vector set
 
