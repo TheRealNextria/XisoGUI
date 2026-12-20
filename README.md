@@ -91,4 +91,4 @@ bin\Release\net8.0-windows\win-x64\publish\
 
 ## 📜 License
 
-MIT License — see [`LICENSE`](LICENSE) for details.
+MIT License.
